@@ -37,8 +37,81 @@ def read_version():
 
 APP_VERSION = read_version()
 
-latest = {"eng_usage": {}, "clients": []}
+# One entry per GPU qmassa reports, keyed by PCI address (e.g. "0000:03:00.0"):
+#   {"name": ..., "driver": ..., "eng_usage": {engine: pct}, "clients": [...]}
+latest = {"devs": {}}
 lock = threading.Lock()
+
+
+def escape_label(value):
+    # Prometheus text format: backslash, double quote and newline are escaped.
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def parse_devs(sample):
+    """Turn one qmassa trace sample into {pci_dev: device dict}.
+
+    Every GPU in the sample is exported, not just the first one. A device whose
+    entry has an unexpected shape is skipped on its own, so one bad device
+    never hides the others. Returns {} when the sample has no usable device.
+    """
+    devs = {}
+    for dev in sample.get("devs_state") or []:
+        try:
+            pci_dev = str(dev["pci_dev"])
+            eng_usage = dev.get("dev_stats", {}).get("eng_usage", {})
+            clients = dev.get("clis_stats", [])
+
+            devs[pci_dev] = {
+                "name": dev.get("vdr_dev") or pci_dev,
+                "driver": dev.get("drv_name") or "",
+                "eng_usage": {
+                    k: (v[-1] if v else 0.0) for k, v in eng_usage.items()
+                },
+                "clients": [
+                    {
+                        "pid": c["pid"],
+                        "comm": c["comm"],
+                        "cpu": (c["cpu_usage"][-1] if c["cpu_usage"] else 0.0),
+                    }
+                    for c in clients
+                    if c.get("is_active")
+                ],
+            }
+        except (KeyError, IndexError, TypeError, AttributeError):
+            continue
+    return devs
+
+
+def render_metrics(devs, version):
+    """Render the Prometheus text exposition for the given devices."""
+    lines = [
+        "# HELP qmassa_exporter_build_info Exporter build metadata (always 1, version in the label)",
+        "# TYPE qmassa_exporter_build_info gauge",
+        f'qmassa_exporter_build_info{{version="{version}"}} 1',
+        "# HELP qmassa_gpu_engine_busy_percent GPU engine busy percentage (DRM fdinfo, via qmassa); device = PCI address, name = GPU model",
+        "# TYPE qmassa_gpu_engine_busy_percent gauge",
+    ]
+    for pci_dev in sorted(devs):
+        d = devs[pci_dev]
+        dev_l = f'device="{escape_label(pci_dev)}",name="{escape_label(d["name"])}"'
+        for engine, pct in d["eng_usage"].items():
+            lines.append(
+                f'qmassa_gpu_engine_busy_percent{{{dev_l},engine="{escape_label(engine)}"}} {pct}'
+            )
+
+    lines.append("# HELP qmassa_gpu_client_cpu_percent Per-process CPU percent for active GPU clients; device = PCI address, name = GPU model")
+    lines.append("# TYPE qmassa_gpu_client_cpu_percent gauge")
+    for pci_dev in sorted(devs):
+        d = devs[pci_dev]
+        dev_l = f'device="{escape_label(pci_dev)}",name="{escape_label(d["name"])}"'
+        for c in d["clients"]:
+            comm = c["comm"].replace('"', "")
+            lines.append(
+                f'qmassa_gpu_client_cpu_percent{{{dev_l},pid="{c["pid"]}",comm="{comm}"}} {c["cpu"]}'
+            )
+
+    return "\n".join(lines) + "\n"
 
 
 def start_qmassa():
@@ -93,35 +166,14 @@ def tail_thread():
             # stale data forever with no visible error.
             if not isinstance(sample, dict):
                 continue
-            devs_state = sample.get("devs_state")
-            if not devs_state:
-                continue
-
-            try:
-                dev = devs_state[0]
-                eng_usage = dev.get("dev_stats", {}).get("eng_usage", {})
-                clients = dev.get("clis_stats", [])
-
-                new_eng_usage = {
-                    k: (v[-1] if v else 0.0) for k, v in eng_usage.items()
-                }
-                new_clients = [
-                    {
-                        "pid": c["pid"],
-                        "comm": c["comm"],
-                        "cpu": (c["cpu_usage"][-1] if c["cpu_usage"] else 0.0),
-                    }
-                    for c in clients
-                    if c.get("is_active")
-                ]
-            except (KeyError, IndexError, TypeError, AttributeError):
-                # Malformed/unexpected shape for this one sample -- skip it,
-                # keep serving the last good values, keep tailing.
+            # Malformed/unexpected shape for this one sample -- skip it (an
+            # empty result), keep serving the last good values, keep tailing.
+            new_devs = parse_devs(sample)
+            if not new_devs:
                 continue
 
             with lock:
-                latest["eng_usage"] = new_eng_usage
-                latest["clients"] = new_clients
+                latest["devs"] = new_devs
 
 
 class MetricsHandler(BaseHTTPRequestHandler):
@@ -132,28 +184,9 @@ class MetricsHandler(BaseHTTPRequestHandler):
             return
 
         with lock:
-            eng = dict(latest["eng_usage"])
-            clients = list(latest["clients"])
+            devs = dict(latest["devs"])
 
-        lines = [
-            "# HELP qmassa_exporter_build_info Exporter build metadata (always 1, version in the label)",
-            "# TYPE qmassa_exporter_build_info gauge",
-            f'qmassa_exporter_build_info{{version="{APP_VERSION}"}} 1',
-            "# HELP qmassa_gpu_engine_busy_percent GPU engine busy percentage (DRM fdinfo, via qmassa)",
-            "# TYPE qmassa_gpu_engine_busy_percent gauge",
-        ]
-        for engine, pct in eng.items():
-            lines.append(f'qmassa_gpu_engine_busy_percent{{engine="{engine}"}} {pct}')
-
-        lines.append("# HELP qmassa_gpu_client_cpu_percent Per-process CPU percent for active GPU clients")
-        lines.append("# TYPE qmassa_gpu_client_cpu_percent gauge")
-        for c in clients:
-            comm = c["comm"].replace('"', "")
-            lines.append(
-                f'qmassa_gpu_client_cpu_percent{{pid="{c["pid"]}",comm="{comm}"}} {c["cpu"]}'
-            )
-
-        body = ("\n".join(lines) + "\n").encode()
+        body = render_metrics(devs, APP_VERSION).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; version=0.0.4")
         self.send_header("Content-Length", str(len(body)))
