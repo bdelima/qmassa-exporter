@@ -8,8 +8,10 @@ A small Python bridge that tails [`qmassa`](https://github.com/ulissesf/qmassa)'
 
 ## Metrics exposed
 
-- `qmassa_gpu_engine_busy_percent{engine="..."}` — per-engine GPU busy percentage (e.g. `render`, `video`, `video-enhance`), straight from DRM fdinfo.
-- `qmassa_gpu_client_cpu_percent{pid="...",comm="..."}` — per-process CPU percent for each active GPU client qmassa is tracking.
+- `qmassa_gpu_engine_busy_percent{device="...",name="...",engine="..."}` — per-engine GPU busy percentage (e.g. `render`, `video`, `video-enhance`), straight from DRM fdinfo.
+- `qmassa_gpu_client_cpu_percent{device="...",name="...",pid="...",comm="..."}` — per-process CPU percent for each active GPU client qmassa is tracking.
+
+Every GPU qmassa reports is exported. `device` is the GPU's PCI address (for example `0000:03:00.0`) and `name` is the model string qmassa reads (for example `Intel Corporation DG2 [Arc A380]`), so a host with an iGPU and a discrete card gets separate series for each. Versions before this change exported only the first GPU and had no `device` or `name` label. A query that selects only on `engine` (or `pid`/`comm`) now matches one series per GPU; add a `device` or `name` matcher to pick one.
 
 **Note:** like all fdinfo-based GPU accounting on the `xe` driver, these numbers have known reporting-accuracy issues relative to `i915` on some engines (see [Ubuntu/Launchpad #2119526](https://bugs.launchpad.net/ubuntu/+source/linux/+bug/2119526)) — trust relative/before-after comparisons on the same host more than absolute cross-driver comparisons.
 
