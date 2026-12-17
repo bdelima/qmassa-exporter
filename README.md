@@ -60,6 +60,19 @@ docker run -d \
 
 `--pid host` is required if you want to see GPU clients running in *other* containers (e.g. Frigate's ffmpeg processes) — qmassa needs the host PID namespace to resolve them. `--privileged` is usually needed for fdinfo access to other containers' processes; try dropping it first and only add it back if you hit permission errors.
 
+### Intel integrated GPUs: load the `msr` module for power
+
+On an Intel iGPU, qmassa reads GPU and package power from the `power` perf PMU (`energy-gpu`, `energy-pkg`) and falls back to the CPU's RAPL MSRs when the PMU has no `energy-gpu`. Some CPUs are in that second group; for example, on a Core Ultra 7 356H (Panther Lake) the PMU offers only `energy-cores`, `energy-pkg`, `energy-psys` and `energy-ram`. There the power series only appear if the host has the `msr` module loaded, and Debian does not load it by default.
+
+On the host:
+
+```bash
+sudo modprobe msr
+echo msr | sudo tee /etc/modules-load.d/msr.conf   # keep it across reboots
+```
+
+Then restart the exporter container so qmassa detects it and the container sees `/dev/cpu/*/msr`. This was tested with `--privileged` (as in the examples above). If `qmassa_gpu_power_watts` is missing for an iGPU, check `/sys/bus/event_source/devices/power/events/` for `energy-gpu`; without it, the MSR path is the only one. A discrete card's power comes from its own hwmon sensors and does not need this.
+
 ### Environment variables
 
 | Variable | Default | Description |
