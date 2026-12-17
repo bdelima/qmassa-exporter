@@ -9,11 +9,38 @@ A small Python bridge that tails [`qmassa`](https://github.com/ulissesf/qmassa)'
 ## Metrics exposed
 
 - `qmassa_gpu_engine_busy_percent{device="...",name="...",engine="..."}` — per-engine GPU busy percentage (e.g. `render`, `video`, `video-enhance`), straight from DRM fdinfo.
+- `qmassa_gpu_power_watts{device="...",name="...",domain="gpu|package"}` — power draw in watts, the same two figures qmassa shows in its `POWER` column (GPU power / package power). `domain="gpu"` is the GPU itself; `domain="package"` is the larger package that contains it (the card, or the SoC for an iGPU). What a driver reports varies by hardware: for example, qmassa shows `0.0` for the package figure of an Arc A380 on `i915`, so that series reads a constant 0 while `domain="gpu"` carries the real number. A GPU whose driver reports no power at all gets no power series.
 - `qmassa_gpu_client_cpu_percent{device="...",name="...",pid="...",comm="..."}` — per-process CPU percent for each active GPU client qmassa is tracking.
 
-Every GPU qmassa reports is exported. `device` is the GPU's PCI address (for example `0000:03:00.0`) and `name` is the model string qmassa reads (for example `Intel Corporation DG2 [Arc A380]`), so a host with an iGPU and a discrete card gets separate series for each. Versions before this change exported only the first GPU and had no `device` or `name` label. A query that selects only on `engine` (or `pid`/`comm`) now matches one series per GPU; add a `device` or `name` matcher to pick one.
+Every GPU qmassa reports is exported. `device` is the GPU's PCI address (for example `0000:03:00.0`) and `name` is the model string qmassa reads (for example `Intel Corporation DG2 [Arc A380]`), so a host with an iGPU and a discrete card gets separate series for each. A query that selects only on `engine` (or `pid`/`comm`) matches one series per GPU; add a `device` or `name` matcher to pick one. For example, the A380's GPU power in Grafana:
+
+```promql
+qmassa_gpu_power_watts{device="0000:03:00.0",domain="gpu"}
+```
+
+Exporter health (see [When qmassa stops](#when-qmassa-stops)):
+
+- `qmassa_exporter_build_info{version="..."}` — always 1, version in the label.
+- `qmassa_exporter_qmassa_up` — 1 while the qmassa child process is running, 0 while it is down or being restarted.
+- `qmassa_exporter_qmassa_restarts_total` — how many times the exporter has restarted qmassa since the exporter started.
+- `qmassa_exporter_last_sample_age_seconds` — seconds since the newest usable qmassa sample (counted from exporter start until the first sample arrives).
 
 **Note:** like all fdinfo-based GPU accounting on the `xe` driver, these numbers have known reporting-accuracy issues relative to `i915` on some engines (see [Ubuntu/Launchpad #2119526](https://bugs.launchpad.net/ubuntu/+source/linux/+bug/2119526)) — trust relative/before-after comparisons on the same host more than absolute cross-driver comparisons.
+
+## When qmassa stops
+
+qmassa runs under a small supervisor inside the exporter:
+
+- If qmassa exits, the exporter logs how it ended (exit status, or the signal that killed it, and how long it had been running), logs qmassa's own output, and starts it again after a short delay (5 s, doubling up to 60 s while it keeps failing quickly). Read it with `docker logs`.
+- If the newest sample is older than `QMASSA_STALE_SECONDS`, the GPU series (`qmassa_gpu_*`) are left out of `/metrics` instead of repeating the last values, so Prometheus and Grafana show a gap rather than a flat line. The `qmassa_exporter_*` health series are always served.
+- A client that disconnects mid-scrape no longer prints a traceback, and a client that connects and sends nothing is dropped after 10 s.
+
+Useful alert expressions:
+
+```promql
+qmassa_exporter_last_sample_age_seconds > 60
+increase(qmassa_exporter_qmassa_restarts_total[1h]) > 0
+```
 
 ## Running it
 
@@ -36,6 +63,7 @@ docker run -d \
 |---|---|---|
 | `EXPORTER_PORT` | `9820` | Port the `/metrics` HTTP server listens on |
 | `QMASSA_INTERVAL_MS` | `1000` | Sampling interval passed to `qmassa -m` |
+| `QMASSA_STALE_SECONDS` | `max(30, 6 × interval)` | Age after which the GPU series are left out of `/metrics`. `0` turns this off (always serve the last values) |
 
 ### docker-compose
 
