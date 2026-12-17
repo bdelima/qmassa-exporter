@@ -106,6 +106,74 @@ def parse_power(power):
     return out or None
 
 
+def _number(val):
+    """val as a float, or None when it is not a real number (bool excluded)."""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def parse_memory(mem_info):
+    """Newest memory reading as {"system": (used, total), "vram": (used, total)}.
+
+    qmassa keeps a rolling window of {"smem_used", "smem_total", "vram_used",
+    "vram_total"} entries (an empty list when the driver reports none). A kind
+    whose total and used are both 0 (an iGPU has no VRAM) is left out.
+    """
+    if not mem_info or not isinstance(mem_info[-1], dict):
+        return {}
+    last = mem_info[-1]
+    out = {}
+    for kind, used_key, total_key in (("system", "smem_used", "smem_total"),
+                                      ("vram", "vram_used", "vram_total")):
+        used, total = _number(last.get(used_key)), _number(last.get(total_key))
+        if used is None or total is None or (used == 0 and total == 0):
+            continue
+        out[kind] = (used, total)
+    return out
+
+
+def parse_freqs(freqs):
+    """Newest clocks as {gt_index: {"current": MHz, "actual": MHz, "min": MHz, "max": MHz}}.
+
+    qmassa keeps a rolling window; each entry is a list with one record per
+    GT (graphics tile) holding "cur_freq", "act_freq", "min_freq", "max_freq".
+    """
+    if not freqs or not isinstance(freqs[-1], list):
+        return {}
+    out = {}
+    for gt, rec in enumerate(freqs[-1]):
+        if not isinstance(rec, dict):
+            continue
+        vals = {}
+        for kind, key in (("current", "cur_freq"), ("actual", "act_freq"),
+                          ("min", "min_freq"), ("max", "max_freq")):
+            v = _number(rec.get(key))
+            if v is not None:
+                vals[kind] = v
+        if vals:
+            out[gt] = vals
+    return out
+
+
+def parse_temps(temps):
+    """Newest temperatures as {sensor name: degrees C}.
+
+    qmassa keeps a rolling window; each entry is a list of {"name", "temp"}
+    records, one per hwmon temperature sensor (already in degrees C).
+    """
+    if not temps or not isinstance(temps[-1], list):
+        return {}
+    out = {}
+    for rec in temps[-1]:
+        if not isinstance(rec, dict):
+            continue
+        v = _number(rec.get("temp"))
+        if v is not None and rec.get("name") not in (None, ""):
+            out[str(rec["name"])] = v
+    return out
+
+
 def parse_devs(sample):
     """Turn one qmassa trace sample into {pci_dev: device dict}.
 
@@ -128,6 +196,9 @@ def parse_devs(sample):
                     k: (v[-1] if v else 0.0) for k, v in eng_usage.items()
                 },
                 "power": parse_power(dev_stats.get("power")),
+                "memory": parse_memory(dev_stats.get("mem_info")),
+                "freqs": parse_freqs(dev_stats.get("freqs")),
+                "temps": parse_temps(dev_stats.get("temps")),
                 "clients": [
                     {
                         "pid": c["pid"],
@@ -189,6 +260,45 @@ def render_metrics(devs, version, health=None):
                 lines.append(
                     f'qmassa_gpu_power_watts{{{dev_l},domain="{domain}"}} {d["power"][domain]}'
                 )
+
+    lines.append("# HELP qmassa_gpu_temperature_celsius GPU temperature in degrees Celsius from the driver's hwmon sensors; sensor = the sensor name qmassa reports; device = PCI address, name = GPU model")
+    lines.append("# TYPE qmassa_gpu_temperature_celsius gauge")
+    for pci_dev in sorted(devs):
+        d = devs[pci_dev]
+        dev_l = f'device="{escape_label(pci_dev)}",name="{escape_label(d["name"])}"'
+        for sensor in sorted(d["temps"]):
+            lines.append(
+                f'qmassa_gpu_temperature_celsius{{{dev_l},sensor="{escape_label(sensor)}"}} {d["temps"][sensor]}'
+            )
+
+    lines.append("# HELP qmassa_gpu_frequency_mhz GPU clock in MHz per GT; kind=current is the requested clock, actual the delivered clock, min and max the limits; device = PCI address, name = GPU model")
+    lines.append("# TYPE qmassa_gpu_frequency_mhz gauge")
+    for pci_dev in sorted(devs):
+        d = devs[pci_dev]
+        dev_l = f'device="{escape_label(pci_dev)}",name="{escape_label(d["name"])}"'
+        for gt in sorted(d["freqs"]):
+            for kind in ("current", "actual", "min", "max"):
+                if kind in d["freqs"][gt]:
+                    lines.append(
+                        f'qmassa_gpu_frequency_mhz{{{dev_l},gt="{gt}",kind="{kind}"}} {d["freqs"][gt][kind]}'
+                    )
+
+    lines.append("# HELP qmassa_gpu_memory_used_bytes GPU memory in use; type=vram is the card's own memory, type=system the shared system memory the GPU can use; device = PCI address, name = GPU model")
+    lines.append("# TYPE qmassa_gpu_memory_used_bytes gauge")
+    for pci_dev in sorted(devs):
+        d = devs[pci_dev]
+        dev_l = f'device="{escape_label(pci_dev)}",name="{escape_label(d["name"])}"'
+        for kind in ("vram", "system"):
+            if kind in d["memory"]:
+                lines.append(f'qmassa_gpu_memory_used_bytes{{{dev_l},type="{kind}"}} {d["memory"][kind][0]}')
+    lines.append("# HELP qmassa_gpu_memory_total_bytes GPU memory available, same type labels as qmassa_gpu_memory_used_bytes")
+    lines.append("# TYPE qmassa_gpu_memory_total_bytes gauge")
+    for pci_dev in sorted(devs):
+        d = devs[pci_dev]
+        dev_l = f'device="{escape_label(pci_dev)}",name="{escape_label(d["name"])}"'
+        for kind in ("vram", "system"):
+            if kind in d["memory"]:
+                lines.append(f'qmassa_gpu_memory_total_bytes{{{dev_l},type="{kind}"}} {d["memory"][kind][1]}')
 
     lines.append("# HELP qmassa_gpu_client_cpu_percent Per-process CPU percent for active GPU clients; device = PCI address, name = GPU model")
     lines.append("# TYPE qmassa_gpu_client_cpu_percent gauge")
