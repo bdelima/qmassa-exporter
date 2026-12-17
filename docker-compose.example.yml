@@ -17,3 +17,6 @@ services:
       TZ: "America/New_York"
       # EXPORTER_PORT: "9820"
       # QMASSA_INTERVAL_MS: "1000"
+      # Leave the GPU series out of /metrics once the newest sample is this
+      # many seconds old (default: max(30, 6 x interval); 0 = never).
+      # QMASSA_STALE_SECONDS: "30"
